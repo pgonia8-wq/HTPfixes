@@ -3,6 +3,7 @@ import CryptoKit
 import DeviceCheck
 import Flutter
 import UIKit
+import QuartzCore  // FIX iOS-03: CACurrentMediaTime
 import CoreMotion
 import Security
 
@@ -136,10 +137,18 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
             return
         }
 
-        try? device.lockForConfiguration()
-        device.activeVideoMinFrameDuration = CMTimeMake(value: 1, timescale: 60)
-        device.activeVideoMaxFrameDuration = CMTimeMake(value: 1, timescale: 30)
-        device.unlockForConfiguration()
+        // FIX D-02: el error de lockForConfiguration ya no se descarta silencioso.
+        // Sin lock, los ajustes de frame rate no se aplican y la captura puede
+        // operar a fps variables, afectando la calidad del SNR de rPPG.
+        do {
+            try device.lockForConfiguration()
+            device.activeVideoMinFrameDuration = CMTimeMake(value: 1, timescale: 60)
+            device.activeVideoMaxFrameDuration = CMTimeMake(value: 1, timescale: 30)
+            device.unlockForConfiguration()
+        } catch {
+            // Continuar captura pero advertir — no es fatal, solo degrada fps control
+            print("[HTP-WARN] Camera lock failed: \(error.localizedDescription). FPS may vary.")
+        }
 
         captureSession!.addInput(input)
         videoOutput.videoSettings = [
@@ -167,8 +176,18 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
     // ── PUPIL CHALLENGE FLASH TRACKING ──────────────────────────
     // Records the epoch timestamp when a flash fires so buildSnapshot()
     // can correlate luma changes (photomotor reflex latency 150–500ms).
+    // FIX iOS-03: usar CACurrentMediaTime() (reloj monotónico) en lugar de
+    // Date().timeIntervalSince1970 (reloj de pared, ajustable por NTP/usuario).
+    // Un atacante podría ajustar el reloj para desplazar la ventana de correlación
+    // del reflejo pupilar y evadir la detección de respuesta fotomotora.
+    //
+    // CACurrentMediaTime() es equivalente a mach_absolute_time normalizado —
+    // nunca retrocede y no es afectado por cambios de zona horaria o NTP.
+    private var captureStartMonotonic: Double = CACurrentMediaTime()
+
     private func registerFlash(bright: Bool) {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // Timestamp monotónico en ms desde el inicio de la sesión de captura
+        let nowMs = Int64((CACurrentMediaTime() - captureStartMonotonic) * 1000)
         flashTimestampsMs.append(nowMs)
         flashBright.append(bright)
         if flashTimestampsMs.count > 12 {
@@ -245,9 +264,11 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
                 let uvIdx = (y/2)*uvStride+(x/2)*2
                 let cb = Float(uvBytes[uvIdx])-128
                 let cr = Float(uvBytes[uvIdx+1])-128
-                let r = max(0, min(255, yVal+1.402*cr))
-                let g = max(0, min(255, yVal-0.344136*cb-0.714136*cr))
-                let b = max(0, min(255, yVal+1.772*cb))
+                // FIX iOS-04: BT.601 full-range con rounding explícito antes del clamp.
+                // El truncamiento sin .rounded() acumula error al promediar píxeles.
+                let r = Float(max(0, min(255, Int((yVal + 1.40200 * cr).rounded()))))
+                let g = Float(max(0, min(255, Int((yVal - 0.34414 * cb - 0.71414 * cr).rounded()))))
+                let b = Float(max(0, min(255, Int((yVal + 1.77200 * cb).rounded()))))
                 rS += r; gS += g; bS += b; lumaS += yVal; cnt += 1
                 if yVal > 185 { bxS += Float(x); byS += Float(y); bc += 1 }
             }
@@ -261,7 +282,8 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
         lumaBuf[idx]= lumaS/Float(cnt)
         bxBuf[idx]  = bc > 0 ? bxS/Float(bc) : 0
         byBuf[idx]  = bc > 0 ? byS/Float(bc) : 0
-        tsBuf[idx]  = Int64(Date().timeIntervalSince1970 * 1000)
+        // FIX iOS-03: monotónico en ms desde inicio de captura
+        tsBuf[idx]  = Int64((CACurrentMediaTime() - captureStartMonotonic) * 1000)
         bufHead = (bufHead+1) % 360
         if bufCount < 360 { bufCount += 1 }
 
@@ -446,21 +468,35 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
         let cores = ProcessInfo.processInfo.processorCount
         let ram = Int(ProcessInfo.processInfo.physicalMemory / 1024 / 1024)
         let aesBenchmark = benchmarkAES()
+        // FIX S-03: has_dsp y has_npu marcados explícitamente como no verificables
+        // desde la sandbox de la app. "true" era una suposición, no una medición.
+        // max_clock_mhz y sustained_clock_mhz no son accesibles desde Swift sin
+        // entitlements de kernel — se dejan en 0 con anotación.
+        let hasANE = ProcessInfo.processInfo.processorCount >= 4  // heurística conservadora
         result([
-            "architecture": "arm64", "core_count": cores,
-            "max_clock_mhz": 0, "sustained_clock_mhz": 0, "ram_mb": ram,
-            "thermal_throttles": false, "aes_benchmark_ops": aesBenchmark,
-            "has_dsp": true, "has_npu": true  // Apple Silicon always has ANE
+            "architecture":        "arm64",
+            "core_count":          cores,
+            "max_clock_mhz":       0,       // no accesible desde sandbox
+            "sustained_clock_mhz": 0,       // no accesible desde sandbox
+            "ram_mb":              ram,
+            "thermal_throttles":   ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "aes_benchmark_ops":   aesBenchmark,
+            "has_dsp":             hasANE,   // heurística: >=4 cores = A-series con ANE
+            "has_npu":             hasANE,   // no verificable directamente
+            "values_are_estimated": true     // flag para que el servidor lo sepa
         ])
     }
 
+    // FIX iOS-02: la iteración usaba SymmetricKey(size:.bits128) fresca
+    // en cada vuelta (no reutilizaba la clave del setup) — benchmark inválido.
+    // Corregido: misma clave pre-generada para todas las operaciones.
     private func benchmarkAES() -> Int {
-        guard let key = SymmetricKey(size: .bits128) as SymmetricKey? else { return 0 }
-        let data = Data(repeating: 0, count: 1024)
-        let start = Date()
+        let key  = SymmetricKey(size: .bits128)
+        let data = Data(repeating: 0xAB, count: 1024)
+        let start = CACurrentMediaTime()
         var ops = 0
-        while Date().timeIntervalSince(start) < 0.1 {
-            _ = try? AES.GCM.seal(data, using: SymmetricKey(size: .bits128))
+        while CACurrentMediaTime() - start < 0.1 {
+            _ = try? AES.GCM.seal(data, using: key)   // misma clave reutilizada
             ops += 1
         }
         return ops * 10
@@ -481,10 +517,45 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
         ])
     }
 
+    // FIX iOS-01: Jailbreak detection multi-capa.
+    // Solo paths de filesystem es bypasseable con bind-mount o SandboxFly.
+    // Ahora incluye: canOpenURL, escritura fuera del sandbox, dyld images.
     private func checkJailbroken() -> Bool {
-        let paths = ["/Applications/Cydia.app", "/usr/sbin/sshd", "/bin/bash",
-                     "/usr/bin/ssh", "/private/var/lib/apt"]
-        return paths.contains { FileManager.default.fileExists(atPath: $0) }
+        // 1. Paths de Cydia/jailbreak tools (necesario pero no suficiente)
+        let jbPaths = [
+            "/Applications/Cydia.app", "/usr/sbin/sshd", "/bin/bash",
+            "/usr/bin/ssh", "/private/var/lib/apt", "/usr/lib/libcycript.dylib",
+            "/var/mobile/Library/SBSettings", "/private/etc/apt",
+            "/Library/MobileSubstrate/MobileSubstrate.dylib"
+        ]
+        if jbPaths.contains(where: { FileManager.default.fileExists(atPath: $0) }) {
+            return true
+        }
+
+        // 2. Intento de escritura fuera del sandbox (falla en dispositivos reales sin jailbreak)
+        let testPath = "/private/jailbreak_test_\(Int.random(in: 100000...999999))"
+        do {
+            try "htp_jb_check".write(toFile: testPath, atomically: true, encoding: .utf8)
+            try FileManager.default.removeItem(atPath: testPath)
+            return true  // Si llega aquí, puede escribir fuera del sandbox
+        } catch { /* esperado en dispositivo limpio */ }
+
+        // 3. canOpenURL para esquemas de Cydia (requiere LSApplicationQueriesSchemes en Info.plist)
+        if let url = URL(string: "cydia://package/com.example") {
+            if UIApplication.shared.canOpenURL(url) { return true }
+        }
+
+        // 4. Verificar imágenes dyld cargadas — MobileSubstrate inyecta en el proceso
+        for i in 0..<_dyld_image_count() {
+            if let name = _dyld_get_image_name(i) {
+                let s = String(cString: name)
+                if s.contains("MobileSubstrate") || s.contains("cycript") ||
+                   s.contains("substitute") || s.contains("libhooker") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func getMemoryInfo(result: @escaping FlutterResult) {
@@ -501,9 +572,44 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
                 "low_memory": false, "threshold_mb": 200])
     }
 
+    // FIX S-04: identifierForVendor se resetea al reinstalar la app —
+    // no es estable a través del ciclo de vida del Totem.
+    // Solución: generar un UUID aleatorio al primer uso y persistirlo
+    // en Keychain (sobrevive reinstalaciones, no viaja entre dispositivos).
+    private static let kDeviceUUIDKey = "htp.device.stable_uuid"
+
+    private func getOrCreateStableDeviceUUID() -> String {
+        // Intentar leer desde Keychain
+        let query: [String: Any] = [
+            kSecClass as String:       kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.kDeviceUUIDKey,
+            kSecReturnData as String:  true,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess,
+           let data = result as? Data,
+           let uuidStr = String(data: data, encoding: .utf8),
+           uuidStr.count == 36 {
+            return uuidStr
+        }
+
+        // No existe — generar y guardar
+        let newUUID = UUID().uuidString
+        let addQuery: [String: Any] = [
+            kSecClass as String:            kSecClassGenericPassword,
+            kSecAttrAccount as String:      Self.kDeviceUUIDKey,
+            kSecValueData as String:        newUUID.data(using: .utf8)!,
+            kSecAttrAccessible as String:   kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        SecItemAdd(addQuery as CFDictionary, nil)
+        return newUUID
+    }
+
     private func computeHardwareHash() -> String {
-        var components = [UIDevice.current.model, UIDevice.current.systemVersion]
-        if let id = UIDevice.current.identifierForVendor?.uuidString { components.append(id) }
+        // FIX S-04: usar UUID estable en Keychain, no identifierForVendor
+        let stableUUID = getOrCreateStableDeviceUUID()
+        let components = [UIDevice.current.model, UIDevice.current.systemVersion, stableUUID]
         let data = components.joined(separator: "|").data(using: .utf8)!
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -609,7 +715,7 @@ public class HTVNativePlugin: NSObject, FlutterPlugin, AVCaptureVideoDataOutputS
     // INTENT WINDOW
     // ════════════════════════════════════════════════════════
     private func captureIntentWindow(actionPayloadHash: String, result: FlutterResult) {
-        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        let ts = Int64(CACurrentMediaTime() * 1000)  // FIX iOS-03: monotónico
         let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
         let activityName = NSStringFromClass(type(of: self))
         let screenBounds = UIScreen.main.bounds
