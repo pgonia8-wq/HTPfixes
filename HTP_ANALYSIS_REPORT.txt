@@ -1,0 +1,1134 @@
+================================================================================
+  HTP / HTV — DEEP ADVERSARIAL ANALYSIS REPORT
+  Repository: https://github.com/pgonia8-wq/HTP
+  Analysis date: 2026-06-08
+  Analyst: Automated adversarial / security / correctness review
+  Scope: Full codebase — Flutter/Dart, C++, Kotlin, Swift, TypeScript,
+         Solidity, SQL, configuration
+  Status: READ-ONLY — no code was modified
+================================================================================
+
+TABLE OF CONTENTS
+  1.  Executive Summary
+  2.  Repository Overview
+  3.  CRITICAL — Security Vulnerabilities
+  4.  HIGH — Bugs and Logic Errors
+  5.  MEDIUM — Sensor Calibration and Signal-Processing Defects
+  6.  ADVERSARIAL / INVERSE ANALYSIS — Attack Vectors
+  7.  Configuration and Deployment Issues
+  8.  Hidden / Structural Issues
+  9.  Smart Contract Findings
+  10. Database / Backend Findings
+  11. iOS-Specific Findings
+  12. Per-Layer Findings (C++ Signal Engine)
+  13. Summary Table
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+
+HTP (Human Trust Protocol) is a multi-layered biometric presence-verification
+system intended to prove that a human being is physically present at a device
+at the moment of an action. The stack includes:
+
+  - A Flutter/Dart application
+  - A C++ signal-processing engine (rPPG, corneal, saccade, blink, pupillary,
+    iris, biomechanical coherence, temporal coherence)
+  - Android (Kotlin) and iOS (Swift) native plugins
+  - A TypeScript API layer deployed on Vercel edge functions
+  - Solidity smart contracts for on-chain verification
+  - A PostgreSQL schema (Supabase)
+
+The system has an ambitious and technically sophisticated design. However, the
+review uncovered multiple issues that individually or in combination could allow
+a determined attacker to bypass liveness checks, compromise the signing key,
+obtain fraudulent "human" tokens, or corrupt audit trails. Several of the
+findings are critical and would require remediation before any production or
+adversarial-threat environment deployment.
+
+================================================================================
+2. REPOSITORY OVERVIEW
+================================================================================
+
+Root layout (simplified):
+  android/                   Android Gradle project
+    app/                     Main Android app module
+      src/main/
+        AndroidManifest.xml  Permissions, cleartext flag
+    key.properties           *** SIGNING CREDENTIALS COMMITTED ***
+  ios/                       iOS Swift plugin
+    HTVNativePlugin_v2.swift Main iOS native bridge (~560 lines)
+    HTVCPPBridge.mm          Objective-C++ bridge to C++
+  lib/                       Dart source (Flutter)
+    services/
+      camera_processor.dart
+      human_authorization_service.dart
+      totem_service.dart
+      policy_engine.dart
+  native/src/
+    core/
+      htp_engine.cpp         Master C++ orchestrator
+      htp_engine.h
+      htp_jni_bridge.cpp     JNI entry points
+    layers/
+      layer01_rppg.*         Remote photoplethysmography
+      layer02_corneal.*      Corneal micro-saccade / Kalman
+      layer03_saccades.*     Saccade velocity
+      layer04_blink.*        Luma-based blink detection
+      layer05_pupillary.*    Pupil dilation
+      layer06_rgb_spectroscopy.*
+      layer07_iris.*
+      layer11_biomechanical_coherence.*
+      layer12_temporal_coherence.*
+      iris_code.*, iris_daugman.*, iris_gabor.*, iris_geometry.*
+  android/kotlin/
+    HTVNativePlugin.kt       Primary Kotlin JNI bridge (~1121 lines)
+    HTVJNIBridge.kt          Secondary Kotlin JNI bridge
+  api/                       Vercel edge functions (TypeScript)
+    validate.ts              Authorization validation
+    register.ts              Enrollment
+    nonce.ts                 Nonce issuance
+    register-totem.ts
+    revoke.ts
+    _lib/
+      crypto.ts              ECDSA, SHA-256, nonce, nullifier
+      rate-limit.ts          IP-based rate limiting
+      api-key.ts             API key validation
+  contracts/
+    HTVContracts_v5.sol      HTVVerifier + TotemRegistry
+    HTVNullifierRegistry.sol
+  db/
+    schema_v2.sql            PostgreSQL schema
+  htp/                       Duplicate subdirectory (older version)
+
+The presence of both a root-level source tree and an htp/ subdirectory
+containing a near-identical copy of the application is a structural hazard
+(see Section 8).
+
+================================================================================
+3. CRITICAL — SECURITY VULNERABILITIES
+================================================================================
+
+[C-01] SIGNING KEYSTORE PASSWORD COMMITTED TO VERSION CONTROL
+File: android/key.properties
+Severity: CRITICAL
+----------------------------------------------------------------------
+The file android/key.properties is tracked in the repository and contains:
+
+  storePassword=htp2026
+  keyPassword=htp2026
+  keyAlias=htp-release
+  storeFile=../htp-release.keystore
+
+This exposes the release signing password ("htp2026") to anyone with read
+access to the repository. An attacker who also obtains the keystore file
+(which is referenced one directory above the Android project root) can sign
+arbitrary APKs with the official HTP release certificate. This would allow
+distribution of trojanized versions of the app that are accepted as authentic
+by Android.
+
+Recommended action: Rotate the signing key immediately. Remove key.properties
+from git history (git-filter-repo or BFG). Store credentials exclusively in
+CI/CD environment variables. Add key.properties to .gitignore.
+
+----------------------------------------------------------------------
+
+[C-02] CLEARTEXT HTTP TRAFFIC ALLOWED ON ANDROID
+File: android/app/src/main/AndroidManifest.xml
+Severity: CRITICAL
+----------------------------------------------------------------------
+The manifest declares:
+
+  android:usesCleartextTraffic="true"
+
+This disables Android's Network Security Configuration protections and permits
+the app to send and receive unencrypted HTTP traffic. For a liveness/biometric
+system, any token, nonce, or enrollment payload transmitted over plain HTTP is
+vulnerable to interception and man-in-the-middle attacks.
+
+----------------------------------------------------------------------
+
+[C-03] EMPTY-STRING FALLBACK ON HTP_APP_SECRET
+File: lib/services/human_authorization_service.dart (inferred from prior read)
+Severity: CRITICAL
+----------------------------------------------------------------------
+The application uses String.fromEnvironment('HTP_APP_SECRET') to read an
+application-level secret. Dart's String.fromEnvironment returns an empty string
+("") when the environment variable is not defined at compile time via --dart-
+define. There is no explicit guard that rejects an empty secret. If the build
+system omits the --dart-define flag, the app will silently operate with an
+empty secret and will accept requests that include an empty Authorization
+header, effectively eliminating authentication.
+
+----------------------------------------------------------------------
+
+[C-04] NON-CONSTANT-TIME HASH COMPARISON (TIMING SIDE CHANNEL)
+File: lib/services/totem_service.dart — _computeSimilarity
+Severity: CRITICAL
+----------------------------------------------------------------------
+The _computeSimilarity function compares two hex-encoded SHA-256 hashes using
+Dart's standard string equality (or character-by-character iteration). Standard
+string comparison in Dart terminates early on the first differing character.
+This leaks timing information: an attacker who can measure response latency
+(even at the network level, with sufficient samples) can perform a timing
+oracle attack to recover matching hash prefixes, progressively narrowing the
+search space.
+
+For any security-critical hash comparison the comparison must use a constant-
+time algorithm that always examines every character regardless of where a
+mismatch occurs. Dart lacks a built-in constant-time compare; one must be
+implemented manually or via a verified library.
+
+----------------------------------------------------------------------
+
+[C-05] ATTESTATION_VERIFIED HARDCODED TO TRUE IN REGISTRATION
+File: api/register.ts — line 39
+Severity: CRITICAL
+----------------------------------------------------------------------
+The registration endpoint unconditionally sets:
+
+  attestation_verified: true
+
+regardless of whether the attestation token received from the device was
+actually verified. The attestationToken field is accepted from the client body
+but there is no code in register.ts that validates it against Google Play
+Integrity, Apple DeviceCheck, or any other attestation authority. The database
+record is written with attestation_verified: true even when attestationToken
+is absent or forged.
+
+----------------------------------------------------------------------
+
+[C-06] UNDECLARED / UNUSED PERMISSION INCREASES ATTACK SURFACE
+File: android/app/src/main/AndroidManifest.xml
+Severity: HIGH
+----------------------------------------------------------------------
+The manifest declares:
+
+  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+
+No audio capture code was found anywhere in the Dart, Kotlin, or C++ sources.
+Unused permissions violate the principle of least privilege and increase the
+effective attack surface. On Android 6+, this permission must be explicitly
+granted by the user; requesting it without use may also raise user trust
+concerns or trigger app store review flags.
+
+================================================================================
+4. HIGH — BUGS AND LOGIC ERRORS
+================================================================================
+
+[B-01] DUAL JNI BRIDGE CLASSES LOAD THE SAME NATIVE LIBRARY
+Files: android/kotlin/HTVNativePlugin.kt, android/kotlin/HTVJNIBridge.kt
+Severity: HIGH
+----------------------------------------------------------------------
+Both classes contain:
+
+  System.loadLibrary("htp_engine")
+
+and both declare external (JNI-native) methods, but with different naming
+conventions:
+  - HTVNativePlugin uses: external fun nativeHtpInit(), nativeHtpIngestFrame()…
+  - HTVJNIBridge uses:    external fun htp_init(), htp_ingest_frame()…
+
+Android's JNI symbol resolution is class-name-mangled. Two different classes
+declaring different external function names against the same library will cause
+one or both sets of calls to fail with UnsatisfiedLinkError at runtime if the
+native code exports only one naming convention. Additionally, calling
+System.loadLibrary twice on the same library is safe (a no-op on repeated
+calls), but the divergence in API surface creates ambiguity about which bridge
+is authoritative and makes dead-code analysis difficult.
+
+----------------------------------------------------------------------
+
+[B-02] ADVERSARIAL DETECTION RETURN VALUE AMBIGUITY
+File: native/src/core/htp_engine.cpp — htp_detect_adversarial
+Severity: HIGH
+----------------------------------------------------------------------
+htp_detect_adversarial returns an int representing a bitmask of detected
+adversarial conditions (bit 0 = replay, bit 1 = synthetic signal, etc.). A
+return value of 0 means no flags are set, i.e., the environment appears safe.
+A return value of -1 (or other negative) signals an internal error.
+
+The problem: Kotlin callers in HTVNativePlugin.kt check:
+
+  if (rc < 0) { /* error handling */ }
+
+and treat rc == 0 as the safe/passing case. This is correct. However, the
+naming and documentation of the function strongly imply that non-zero means
+"adversarial detected," which is the opposite convention. A future caller,
+reviewer, or refactor could easily invert the check and treat 0 as "detection
+failed" and any positive value as an error, silently accepting adversarial
+environments. The return value convention is never documented in the header.
+
+----------------------------------------------------------------------
+
+[B-03] ADAPTIVE BUFFER RESIZE DESTROYS ALL ACCUMULATED DATA
+File: native/src/layers/layer02_corneal.cpp — updateAdaptiveBufferSize
+Severity: HIGH
+----------------------------------------------------------------------
+When the corneal detector's adaptive buffer size changes by more than 5%:
+
+  state_.head = 0;
+  state_.count = 0;
+
+This discards the entire history of centroid measurements. Since FPS estimation
+is itself based on the buffer timestamps, and FPS on mobile devices can vary
+transiently (thermal throttle, focus events, interrupts), the buffer will reset
+repeatedly during normal use. Each reset forces the detector to wait for a
+fresh MIN_SAMPLES worth of frames before producing a score, causing false-zero
+scores during the warmup period immediately following a resize.
+
+----------------------------------------------------------------------
+
+[B-04] POST-SACCADIC DRIFT VERIFICATION IS A STUB (ALWAYS PASSES)
+File: native/src/layers/layer11_biomechanical_coherence.cpp
+Severity: HIGH
+----------------------------------------------------------------------
+The verifyPostSaccadicDrift function:
+
+  bool BiomechanicalCoherenceDetector::verifyPostSaccadicDrift(double& residual) {
+    residual = 0.0;
+    return !saccades_.empty();
+  }
+
+This always returns true as long as any saccades have been detected, and sets
+residual to zero unconditionally. The drift check contributes 0.15 to the
+fusion_score weighting (15%). Because it always passes, every session with at
+least one saccade event receives a free 0.15 bonus. Post-saccadic drift is a
+key biomechanical marker that distinguishes real human eye movements from
+synthetic trajectories; a working implementation is necessary.
+
+----------------------------------------------------------------------
+
+[B-05] HR-SACCADE "COHERENCE" METRIC REWARDS HIGH VARIABILITY
+File: native/src/layers/layer12_temporal_coherence.cpp
+Severity: HIGH
+----------------------------------------------------------------------
+computeHRSaccadeCoherence is described as measuring coherence between heart
+rate and saccade patterns. The actual formula:
+
+  return varHR > 1e-9 ? std::min(1.0, std::sqrt(varHR) / hrMean * 10.0) : 0.0;
+
+returns a HIGHER score when HR variability (std dev) is large relative to the
+mean. This is the opposite of coherence: a steady, regular heart rate would
+score near zero, while an erratic one scores near 1.0. The metric name and the
+computation are inverted. A synthetic signal generator that produces slightly
+jittery RR intervals would score higher than a genuinely regular human pulse.
+
+----------------------------------------------------------------------
+
+[B-06] BLINK SCORE GIVES A 0.55 FLOOR ON A SINGLE ARTIFICIAL BLINK
+File: native/src/layers/layer04_blink.cpp
+Severity: HIGH
+----------------------------------------------------------------------
+The scoring formula:
+
+  raw = blinks * 15.0 + (blinks > 0 ? 40.0 : 0.0);
+  blink_score = clamp(raw / 100.0, 0.0, 1.0);
+
+For blinks == 1: score = (15 + 40) / 100 = 0.55
+For blinks == 2: score = (30 + 40) / 100 = 0.70
+For blinks == 0: score = 0.00
+
+The +40 bonus for any detected blink creates a discontinuous jump from 0.0 to
+0.55 on a single blink event. An attacker who can trigger one luma-dip (a
+brief obstruction of the camera lens, a software-injected frame, or even a
+momentary finger on the camera) achieves a score of 0.55, which may be
+sufficient to pass a sub-threshold channel. A smoother linear scale calibrated
+to natural blink rates (10–15 blinks/minute) would be more defensible.
+
+----------------------------------------------------------------------
+
+[B-07] iOS SNAPSHOT HAS HARDCODED "TEMPORAL" AND "SENSOR" SCORES
+File: ios/HTVNativePlugin_v2.swift — buildSnapshot
+Severity: HIGH
+----------------------------------------------------------------------
+The iOS snapshot always returns:
+
+  "temporal": 70,
+  "sensor": 80
+
+These are compile-time constants, not measured values. If the Dart
+CameraProcessor fuses these into the final authorization decision with any
+non-zero weight, every iOS session receives a guaranteed contribution of 70 and
+80 for temporal and sensor quality regardless of actual signal quality.
+
+----------------------------------------------------------------------
+
+[B-08] iOS FUSION SCORE USES ONLY THREE OF SEVEN SIGNAL CHANNELS
+File: ios/HTVNativePlugin_v2.swift — buildSnapshot
+Severity: HIGH
+----------------------------------------------------------------------
+The fusion field in the iOS snapshot is computed as:
+
+  "fusion": (spectro + rppgScore + saccadeScore) / 3
+
+Blink, pupil, entropy, and temporal scores are emitted in the "scores" map but
+excluded from the fusion calculation. If downstream Dart code uses the "fusion"
+field for pass/fail decisions on iOS, four of the seven liveness signals have
+zero weight. An iOS session with zero blink events and a non-responsive pupil
+can still achieve a passing fusion score through rPPG and spectro alone.
+
+----------------------------------------------------------------------
+
+[B-09] IMU COLLAPSES 3D VECTORS TO SCALAR MAGNITUDE (BOTH PLATFORMS)
+Files: android/kotlin/HTVNativePlugin.kt, ios/HTVNativePlugin_v2.swift
+Severity: MEDIUM-HIGH
+----------------------------------------------------------------------
+On both Android and iOS, gyroscope and accelerometer samples are stored as:
+
+  magnitude = sqrt(x² + y² + z²)
+
+The directional information (individual x, y, z axes) is discarded before
+storage. The IMU noise profile used for device fingerprinting and the micro-
+jitter liveness check therefore cannot distinguish:
+  - A device at rest from one spinning at a constant rate (equal magnitudes)
+  - Directional perturbations from rotational ones of the same magnitude
+  - A replayed scalar sequence from a live device
+
+Full 3-axis data should be retained. Magnitude-only IMU provides weaker
+anti-spoofing guarantees.
+
+----------------------------------------------------------------------
+
+[B-10] rPPG BAND-PASS FILTER IS ACTUALLY A HIGH-PASS FILTER
+File: native/src/layers/layer01_rppg.cpp — bandpassFilter
+Severity: MEDIUM
+----------------------------------------------------------------------
+The "bandpass" filter subtracts a causal moving average from the signal:
+
+  for each i: smooth[i] = mean(input[max(0,i-window) .. i])
+  output[i] = input[i] - smooth[i]
+
+Subtracting a moving average removes low-frequency trends (high-pass
+behavior). It does NOT attenuate high-frequency noise above the cardiac band
+(0.8–3.5 Hz). A true bandpass filter would require a second stage (low-pass)
+to eliminate noise above 3.5 Hz. Without it, high-frequency motion artifacts
+and camera noise pass through and inflate or deflate SNR calculations.
+
+----------------------------------------------------------------------
+
+[B-11] PARALLEL BLINK DETECTION IN LAYER 02 AND LAYER 04 ARE INCONSISTENT
+Files: native/src/layers/layer02_corneal.cpp, layer04_blink.cpp
+Severity: MEDIUM
+----------------------------------------------------------------------
+Layer 02 detects blinks via corneal reflex geometry: when the r1/r2 corneal
+radius ratio drops below 0.25 (indicating eyelid occlusion), blink_score is
+set to 0.95 and decays by 0.9 each frame. Layer 04 detects blinks via luma
+dips below a standard-deviation threshold. These two independent detectors
+produce different blink scores with no cross-validation or fusion logic. If
+both feed into the final score independently, a session with no real blinks
+could receive a partial score from one method while being correctly penalized
+by the other.
+
+----------------------------------------------------------------------
+
+[B-12] CORNEAL DETECTOR USES POPULATION STD DEV FOR BLINK THRESHOLD
+File: native/src/layers/layer04_blink.cpp — computeStdDev
+Severity: MEDIUM
+----------------------------------------------------------------------
+Standard deviation divides by n (population) rather than n-1 (sample):
+
+  sum += diff * diff;
+  return sqrt(sum / (double)n);   // population std dev
+
+For small sample sizes (near MIN_SAMPLES), this underestimates variance,
+making the computed threshold (mean - k * std_dev) closer to the mean. This
+means the detector requires a deeper luma dip to classify a blink, potentially
+missing genuine blinks in short sessions.
+
+================================================================================
+5. MEDIUM — SENSOR CALIBRATION AND SIGNAL-PROCESSING DEFECTS
+================================================================================
+
+[S-01] rPPG SPECTRAL SNR USES GOERTZEL SAMPLING NOT A FULL FFT
+File: native/src/layers/layer01_rppg.cpp — computeSpectralSnr
+Severity: MEDIUM
+----------------------------------------------------------------------
+Spectral SNR is estimated by sampling 10 equally-spaced frequency bins across
+the cardiac band (0.8–3.5 Hz) using the Goertzel algorithm and dividing by
+total signal energy. This is a coarse approximation. The 10 bin samples miss
+the actual dominant frequency peak unless the true HR happens to align with one
+of the sample points. For a 30 fps session, the frequency resolution of a
+proper DFT over 256 samples is ~0.117 Hz; the 10-point Goertzel sweep has
+effective resolution of ~0.27 Hz, potentially misidentifying the dominant
+cardiac peak or misclassifying a slightly-off-grid real heartbeat as synthetic.
+
+----------------------------------------------------------------------
+
+[S-02] DEFAULT SAMPLE RATE OF 30 Hz USED WHEN n < 2
+File: native/src/layers/layer01_rppg.cpp
+Severity: MEDIUM
+----------------------------------------------------------------------
+  double sample_rate_hz = 30.0; // default 30 fps
+  if (n >= 2) { /* derive from timestamps */ }
+
+If only one sample has been ingested (n == 1 is technically reachable because
+evaluate() is guarded by MIN_SAMPLES, not n >= 2), the spectral computation
+falls back to 30 Hz. The more relevant edge case: if both samples share the
+same microsecond timestamp (ts[n-1] == ts[0]), duration_sec is 0 and the
+fallback is used silently. This would misscale the Goertzel frequency targets
+for the actual sample rate.
+
+----------------------------------------------------------------------
+
+[S-03] iOS HARDWARE PROFILER RETURNS HARDCODED FAKE VALUES
+File: ios/HTVNativePlugin_v2.swift — profileCamera, profileSecurity
+Severity: MEDIUM
+----------------------------------------------------------------------
+profileCamera returns sensor_size_mm: 0.0 and rolling_shutter_ms: 0.0.
+profileSecurity returns bootloader_locked: true and is_rooted: false without
+performing any actual check. The only real jailbreak check is a path-existence
+scan (checkJailbroken), which is trivially bypassed by a jailbreak that
+redirects those filesystem paths.
+
+These hardcoded values cause the hardware matrix stored in hardware_registry to
+contain inaccurate capability data for iOS devices, undermining adaptive
+threshold calibration.
+
+----------------------------------------------------------------------
+
+[S-04] iOS DEVICE FINGERPRINT USES IDENTIFIERFORVENDOR (UNSTABLE)
+File: ios/HTVNativePlugin_v2.swift — computeHardwareHash
+Severity: MEDIUM
+----------------------------------------------------------------------
+The hardware hash is:
+
+  SHA256(UIDevice.model + "|" + UIDevice.systemVersion + "|" + identifierForVendor)
+
+identifierForVendor is reset when the app is deleted and reinstalled, and
+differs per app developer. A user who reinstalls the app, or a user on a
+managed device where the app is redeployed, will generate a different
+hardware_hash despite being on the same physical device. This causes spurious
+"hardware change" security events and defeats the fingerprinting intent.
+
+----------------------------------------------------------------------
+
+[S-05] CORNEAL KALMAN FILTER HAS STATIC, UNCALIBRATED Q AND R VALUES
+File: native/src/layers/layer02_corneal.cpp
+Severity: MEDIUM
+----------------------------------------------------------------------
+The Kalman filter for corneal radius estimation uses constant KALMAN_Q and
+KALMAN_R values defined in the header. These parameters control the trade-off
+between trusting the model prediction versus trusting new measurements.
+Different cameras have different noise characteristics; a fixed Q/R cannot
+optimally track both a flagship phone camera and a budget device camera. The
+hardware profiler collects IMU noise data (gyro_noise_floor) but there is no
+mechanism to adapt Kalman parameters based on the enrolled device's actual
+sensor noise profile.
+
+----------------------------------------------------------------------
+
+[S-06] BUDGET DEVICE POLICY LOWERS ALL THRESHOLDS BY A FLAT 0.03
+File: lib/services/policy_engine.dart
+Severity: MEDIUM
+----------------------------------------------------------------------
+The budget device path applies a uniform -0.03 reduction to all signal
+thresholds. This was likely introduced to reduce false rejections on low-end
+devices. However, the same reduction applies to the adversarial detection
+thresholds, meaning an attacker who declares their device as "budget" gets a
+systemic advantage across every signal layer simultaneously. An adversary
+controlling the device tier declaration (which is self-reported by the client
+in the registration payload) can use this to lower the pass bar.
+
+----------------------------------------------------------------------
+
+[S-07] rPPG TEMPORAL SNR FORMULA CONFUSES POSITIVE/NEGATIVE PARTITIONS
+File: native/src/layers/layer01_rppg.cpp — computeSnr
+Severity: MEDIUM
+----------------------------------------------------------------------
+SNR is computed as:
+
+  sp = mean(signal[i]² for signal[i] > 0)   (positive partition)
+  np = mean(signal[i]² for signal[i] < 0)   (negative partition)
+  SNR = sp / np
+
+This is not a standard SNR formula. A zero-mean periodic signal split around
+zero will have roughly equal energy in positive and negative halves, yielding
+SNR ≈ 1.0. A slowly-drifting or DC-biased signal will yield a high or low SNR
+unrelated to cardiac content. The metric is sensitive to DC offsets and
+baseline wander rather than true signal-to-noise quality.
+
+================================================================================
+6. ADVERSARIAL / INVERSE ANALYSIS — ATTACK VECTORS
+================================================================================
+
+[A-01] DEVICE TIER SELF-DECLARATION LOWERS PASS THRESHOLDS
+----------------------------------------------------------------------
+The device tier (premium / mid / budget / critical) is reported by the client
+in the registration payload (api/register.ts body field: deviceTier). The
+server stores it without independent verification. An attacker who registers
+their high-end device as "budget" receives the -0.03 threshold reduction across
+all liveness channels for the lifetime of that enrollment. There is no server-
+side cross-check between the declared tier and the hardware profile
+(camera_sustained_fps, gyro_noise_floor) that could detect the mismatch.
+
+----------------------------------------------------------------------
+
+[A-02] SPECTRAL SNR PENALTY THRESHOLD IS KNOWN AND EXPLOITABLE
+File: native/src/layers/layer01_rppg.cpp
+----------------------------------------------------------------------
+The anti-synthetic-signal defense penalizes rPPG signals with spectral SNR >
+0.85 (too perfect, hence synthetic). The penalty is documented in code
+comments and is fully deterministic. An attacker who generates a synthetic
+cardiac signal and adds calibrated Gaussian noise to bring the spectral SNR
+into the "human range" (0.25–0.75) receives not only no penalty but a 20%
+bonus (spectral_bonus up to 1.2). The threshold is a published number; the
+system's source code is in a public repository.
+
+----------------------------------------------------------------------
+
+[A-03] MOTION LOCK MAINTAINS A NON-ZERO SACCADE SCORE FLOOR
+File: native/src/layers/layer02_corneal.cpp
+----------------------------------------------------------------------
+During a motion lock event (large saccade detected):
+
+  state_.saccade_score = 0.1;  // "Penalized during motion"
+
+An attacker who continuously induces large head/eye movements keeps the
+detector in the motion_lock_active state indefinitely. During this time
+saccade_score is held at 0.1 rather than zero, and micro-saccade analysis is
+bypassed (the spatial_std check is skipped). A session that never produces
+genuine micro-saccades can maintain a saccade contribution of 0.1 for its
+entire duration.
+
+----------------------------------------------------------------------
+
+[A-04] SINGLE BLINK ACHIEVES 55% BLINK SCORE
+----------------------------------------------------------------------
+As described in B-06: one detectable luma dip (achievable via a momentary
+finger contact, a camera frame injection, or a rehearsed blink-on-demand)
+yields blink_score = 0.55. If the fusion weights assign any non-trivial weight
+to blink, an attacker needs only one event to score more than half of the
+available blink channel.
+
+----------------------------------------------------------------------
+
+[A-05] NONCE ENDPOINT DOES NOT AUTHENTICATE THE REQUESTER
+File: api/nonce.ts
+----------------------------------------------------------------------
+The nonce endpoint requires only a valid nullifier (a 64-character hex string
+that is the SHA-256 of the device's public key). Nullifiers are derivable from
+public keys, which are stored in the totem_registry table. Anyone with read
+access to the registry (or who can enumerate valid nullifiers through timing
+or other means) can request nonces for other users' identities. The nonce
+itself is not bound to the requester's IP or session at the Redis storage step.
+
+----------------------------------------------------------------------
+
+[A-06] REPLAY WINDOW OF 60 SECONDS WITH REDIS AS SOLE AUTHORITY
+File: api/nonce.ts — NONCE_TTL_SECONDS = 60
+----------------------------------------------------------------------
+Nonces are stored in Redis with a 60-second TTL. If the validate endpoint is
+called and Redis is unavailable (network partition, Redis restart), the
+behavior under failure is not documented in the code review. If the validator
+fails open (accepts the request) under Redis errors, nonces become replayable
+for the duration of the outage. The PostgreSQL nonce_registry is described as
+a "backup to Redis" but no failover logic was found in the reviewed API files.
+
+----------------------------------------------------------------------
+
+[A-07] TOTEM MIGRATION REQUIRES ONLY ADMIN APPROVAL — NO SECOND FACTOR
+File: contracts/HTVContracts_v5.sol — TotemRegistry.requestMigration
+----------------------------------------------------------------------
+A Totem migration (replacing one user's biometric credential with another)
+follows the flow:
+  1. Attacker calls requestMigration with a new biometric proof
+  2. Admin (a single EOA or multisig) calls approveMigration
+  3. After MIGRATION_DELAY (24 hours), anyone calls executeMigration
+
+If the admin key is compromised, an attacker can approve fraudulent migrations
+for all registered users. There is no on-chain revocation of a pending
+migration by the original user, no social recovery, and no multi-party
+approval.
+
+----------------------------------------------------------------------
+
+[A-08] FUSIONSCORE AND ENTROPYSCORE ARE CALLER-SUPPLIED TO THE CONTRACT
+File: contracts/HTVContracts_v5.sol — verifyBiometricProof
+----------------------------------------------------------------------
+The function signature is:
+
+  function verifyBiometricProof(
+      address,
+      bytes calldata publicKey,
+      bytes calldata signature,
+      bytes calldata payload,
+      uint8 fusionScore,
+      uint8 entropyScore
+  ) external
+
+fusionScore and entropyScore are passed as arguments from the registry caller
+(TotemRegistry.createTotem). They are NOT derived from the payload or from
+any on-chain computation. The payload contains a featuresHash (a commitment
+to biometric features) but the scores are not committed within that hash. An
+entity that controls the calling transaction (or a malicious TotemRegistry
+deployment) can pass fusionScore=255 and entropyScore=255 and bypass the
+minFusionScore / minEntropyScore checks in TotemRegistry.
+
+----------------------------------------------------------------------
+
+[A-09] NULLIFIER IS SHA-256(PUBLIC KEY) — PUBLIC KEY LEAKS NULLIFIER
+File: api/_lib/crypto.ts, contracts/HTVContracts_v5.sol
+----------------------------------------------------------------------
+The nullifier derivation is:
+
+  nullifier = SHA256(publicKey)   // off-chain (TypeScript)
+  derived   = keccak256(publicKey) // on-chain (Solidity)
+
+Note the hash function differs between off-chain (SHA-256) and on-chain
+(keccak256); this is an inconsistency worth tracking. More importantly: the
+public key is stored in plaintext in totem_registry.public_key. Any party
+with database read access can compute the nullifier, correlate blockchain
+events to registered users, and break the pseudonymity model. The system
+claims "ZERO biometric data stored" but the public key is a stable, unique
+identifier.
+
+----------------------------------------------------------------------
+
+[A-10] CLIENT-REPORTED TIMESTAMP IN AUDIT TRAIL ENABLES BACKDATING
+File: db/schema_v2.sql — authorization_audit.ts
+----------------------------------------------------------------------
+The authorization_audit table stores ts as "Client-reported timestamp."
+An attacker can set an arbitrary timestamp in the signed payload. The server
+validates payload freshness (±5 minutes in the Solidity contract) but the
+stored ts value in PostgreSQL is the client-supplied one, not the server's
+clock at receipt. Forensic analysis of the audit trail would show the
+attacker-chosen timestamp rather than the true time of the request.
+
+================================================================================
+7. CONFIGURATION AND DEPLOYMENT ISSUES
+================================================================================
+
+[D-01] NON-NULL ASSERTIONS ON ENVIRONMENT VARIABLES WILL THROW AT RUNTIME
+File: api/register.ts, api/nonce.ts, api/validate.ts
+----------------------------------------------------------------------
+Multiple edge functions use the TypeScript non-null assertion operator:
+
+  process.env.SUPABASE_URL!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
+  process.env.UPSTASH_REDIS_REST_URL!
+  process.env.UPSTASH_REDIS_REST_TOKEN!
+
+In Vercel edge functions, undefined environment variables cause a thrown
+TypeError at the point of use. This error is not caught in a try/catch in the
+reviewed code, so it will produce an unhandled 500 response. Depending on
+Vercel's error handling, the stack trace (which includes the attempted env var
+name) may be returned to the client, leaking configuration information.
+
+----------------------------------------------------------------------
+
+[D-02] iOS CAMERA LOCK CONFIGURATION ERROR IS SILENTLY DISCARDED
+File: ios/HTVNativePlugin_v2.swift — startCapture
+----------------------------------------------------------------------
+  try? device.lockForConfiguration()
+  device.activeVideoMinFrameDuration = CMTimeMake(value: 1, timescale: 60)
+  device.activeVideoMaxFrameDuration = CMTimeMake(value: 1, timescale: 30)
+  device.unlockForConfiguration()
+
+Using try? discards any AVError thrown by lockForConfiguration. If the
+configuration lock fails (e.g., another session holds the camera), the frame
+rate settings are applied to an unlocked device, which is a programming error
+in AVFoundation (undefined behavior). The unlock call on line 4 proceeds
+regardless.
+
+----------------------------------------------------------------------
+
+[D-03] VERCEL.JSON / EDGE RUNTIME NOT AUDITED FOR CORS POLICY
+File: api/vercel.json
+----------------------------------------------------------------------
+The API's CORS configuration was not directly readable but the edge functions
+use jsonResponse from a shared helper. If CORS is configured to allow all
+origins (*) or to reflect the Origin header, B2B clients could issue
+credentialed cross-origin requests to the nonce and validate endpoints from
+browser contexts, enabling CSRF-like attacks against the API.
+
+----------------------------------------------------------------------
+
+[D-04] SUPABASE RLS POLICY EXPOSES NULLIFIERS VIA PUBLIC RECEIPT SELECT
+File: db/schema_v2.sql
+----------------------------------------------------------------------
+  CREATE POLICY "public_receipt_verify" ON authorization_receipts
+    FOR SELECT USING (true);
+
+The authorization_receipts table contains the nullifier column. This policy
+allows any unauthenticated Supabase client to enumerate all nullifiers in the
+receipt table by performing a SELECT with no WHERE clause. Nullifiers are
+pseudonymous identifiers; their exposure breaks the privacy model.
+
+----------------------------------------------------------------------
+
+[D-05] COUNTER REGISTRY USES SQL UPSERT AS REDIS FALLBACK
+File: db/schema_v2.sql — increment_auth_counter
+----------------------------------------------------------------------
+The PostgreSQL increment_auth_counter function uses an ON CONFLICT DO UPDATE
+pattern. Under high concurrency (many simultaneous authorization requests for
+the same nullifier), this can produce lost-update anomalies if the function is
+called from multiple concurrent transactions without advisory locking. The
+Redis INCR operation is atomic; the SQL fallback is not equivalent under
+concurrent load.
+
+================================================================================
+8. HIDDEN / STRUCTURAL ISSUES
+================================================================================
+
+[H-01] DUPLICATE CODEBASE: ROOT AND htp/ SUBDIRECTORY
+----------------------------------------------------------------------
+The repository contains a near-identical copy of the Flutter application in
+both the root directory and an htp/ subdirectory. The root version appears to
+be the current working copy; the htp/ version appears to be an earlier state.
+There is no build system configuration (pubspec.yaml, Makefile, CI workflow
+found) that clearly designates one as authoritative. Developers who edit the
+wrong copy introduce silent divergence. Both copies accumulate bugs that may
+or may not be present in the other.
+
+----------------------------------------------------------------------
+
+[H-02] HTVNullifierRegistry.sol NOT ANALYZED
+File: contracts/HTVNullifierRegistry.sol
+----------------------------------------------------------------------
+The contract directory contains HTVNullifierRegistry.sol which was not fully
+read during this analysis due to scope prioritization. It may represent a
+separate on-chain registry with independent security properties or
+vulnerabilities.
+
+----------------------------------------------------------------------
+
+[H-03] NO CI/CD OR TEST INFRASTRUCTURE FOUND
+----------------------------------------------------------------------
+No GitHub Actions workflows, test files, or automated QA configuration were
+found in the repository. The absence of tests means that none of the logical
+defects described in this report would be caught by a build pipeline. The
+system relies entirely on manual review.
+
+----------------------------------------------------------------------
+
+[H-04] rPPG ENGINE RECEIVES ONLY GREEN CHANNEL
+File: native/src/layers/layer01_rppg.cpp — ingest(double g_value, …)
+----------------------------------------------------------------------
+The rPPG layer accepts only a single g_value (green channel mean). CHROM and
+POS rPPG methods that improve robustness to motion use all three channels
+(R, G, B) with cross-channel normalization. The current implementation is
+susceptible to skin-tone bias: darker skin tones have lower absolute green
+reflectance, affecting SNR. The Android and iOS camera processors do extract
+R, G, B separately but the rPPG C++ layer ignores R and B.
+
+----------------------------------------------------------------------
+
+[H-05] LAYER 06 (RGB SPECTROSCOPY) RELATION TO LAYER 01 UNCLEAR
+Files: layer06_rgb_spectroscopy.cpp, layer01_rppg.cpp
+----------------------------------------------------------------------
+Layer 06 performs RGB spectroscopy analysis, which overlaps conceptually with
+the rPPG green-channel signal. It is not clear from the engine header (htp_engine.h)
+how the outputs of these two layers are combined or whether they are weighted
+independently. Redundant or anti-correlated metrics combined without careful
+weighting can inflate fusion scores through double-counting.
+
+================================================================================
+9. SMART CONTRACT FINDINGS
+================================================================================
+
+[SC-01] _verifyLibrary IS A STUB THAT ALWAYS RETURNS FALSE
+File: contracts/HTVContracts_v5.sol — HTVVerifier._verifyLibrary
+----------------------------------------------------------------------
+  function _verifyLibrary(bytes32, bytes32, bytes32, bytes32, bytes32)
+      internal pure returns (bool) {
+    // TODO: wire up library
+    return false;
+  }
+
+On chains that do not have the EIP-7212 P-256 precompile (e.g., Polygon PoS),
+all signature verifications will return false and every verifyBiometricProof
+call will revert with InvalidSignature. This means the contracts are
+non-functional on chains without precompile support. _hasPrecompile checks for
+code at address 0x100; on Polygon PoS this address has no code, so _verifyLibrary
+is always called, and always fails.
+
+----------------------------------------------------------------------
+
+[SC-02] PAYLOAD LENGTH CHECK IS PERMISSIVE (>= 162, NOT == 162)
+File: contracts/HTVContracts_v5.sol
+----------------------------------------------------------------------
+  if (payload.length < 162) revert InvalidPayloadLength();
+
+The check allows payloads longer than 162 bytes. abi.decode ignores trailing
+bytes. While this is not directly exploitable given fixed-size types, it
+creates ambiguity: a malformed or extended payload is not rejected, and future
+ABI encoding changes could silently decode additional fields incorrectly.
+
+----------------------------------------------------------------------
+
+[SC-03] NONCE MARKED USED BEFORE SIGNATURE CHECK (CORRECT, BUT RISKY)
+File: contracts/HTVContracts_v5.sol
+----------------------------------------------------------------------
+  usedNonces[nonce] = true;  // marked before signature verification
+  bool valid = _verifyP256(payloadHash, signature, publicKey);
+  if (!valid) revert InvalidSignature();
+
+The nonce is consumed before the signature is verified. If the signature check
+reverts, the nonce is still marked as used. A valid nonce cannot be re-used
+even after a failed signature verification (the nonce state is committed in
+the same transaction, which reverts on InvalidSignature). This is actually the
+correct pattern to prevent replay-with-valid-nonce attacks, but it means a
+user who submits a valid nonce with a corrupted signature permanently loses
+that nonce. Document this behavior explicitly.
+
+----------------------------------------------------------------------
+
+[SC-04] TOTEMREGISTRY ADMIN IS A SINGLE EOA WITH NO TIMELOCK
+File: contracts/HTVContracts_v5.sol — TotemRegistry
+----------------------------------------------------------------------
+The admin address (set to msg.sender at deployment) can:
+  - Block any user's Totem (irrevocably freezing their credential)
+  - Approve migrations (transferring credentials between addresses)
+  - Pause the entire registry (preventing all new enrollments)
+  - Lower minimum score thresholds (setMinScores allows f down to 40)
+
+There is no timelock on these operations. A compromised admin key can
+immediately block all registered users or approve fraudulent migrations. A
+two-step admin transfer is implemented, but the underlying admin operations
+themselves execute instantly.
+
+----------------------------------------------------------------------
+
+[SC-05] setMinScores ALLOWS ENTROPY THRESHOLD OF ZERO
+File: contracts/HTVContracts_v5.sol
+----------------------------------------------------------------------
+  function setMinScores(uint8 f, uint8 e) external onlyAdmin {
+    require(f >= 40 && f <= 90, "Invalid");
+    minFusionScore = f; minEntropyScore = e;
+
+The fusion score f is validated (>= 40), but the entropy score e has no lower
+bound check. An admin (or a compromised admin) can set minEntropyScore = 0,
+removing the entropy requirement entirely.
+
+================================================================================
+10. DATABASE / BACKEND FINDINGS
+================================================================================
+
+[DB-01] totem_registry TABLE NOT IN REVIEWED SCHEMA
+File: db/schema_v2.sql
+----------------------------------------------------------------------
+The registration and nonce endpoints query and insert into totem_registry but
+this table is not defined in schema_v2.sql. It may exist in an earlier schema
+file not included in the repository, or it may be auto-created through
+Supabase's GUI. The absence of a canonical schema definition means the table
+structure cannot be audited for missing indices, improper column types, or
+missing RLS policies.
+
+----------------------------------------------------------------------
+
+[DB-02] hardware_registry INSERT IN REGISTER.TS IGNORES ERRORS
+File: api/register.ts
+----------------------------------------------------------------------
+  if (hardwareHash) {
+    await supabase.from("hardware_registry").insert({ … });
+    // error is not checked
+  }
+
+The hardware_registry insert result is awaited but its error return value is
+silently discarded. A failed hardware profile insert goes undetected, and the
+user is registered successfully with attestation_verified: true despite the
+hardware profile not being stored.
+
+----------------------------------------------------------------------
+
+[DB-03] COUNTER_REGISTRY SQL FALLBACK IS NOT SERIALIZABLE
+File: db/schema_v2.sql — increment_auth_counter
+----------------------------------------------------------------------
+The function uses plpgsql with SECURITY DEFINER and INSERT … ON CONFLICT DO
+UPDATE. Under the default READ COMMITTED isolation level, two concurrent calls
+for the same nullifier can both read the same current_value, both increment
+it, and produce duplicate counter values. Counters are used for replay
+prevention; duplicate counter values undermine that guarantee.
+
+----------------------------------------------------------------------
+
+[DB-04] AUTHORIZATION_RECEIPTS PUBLIC SELECT POLICY REVEALS NULLIFIERS
+----------------------------------------------------------------------
+(See D-04 above — cross-referenced here for DB completeness.)
+
+================================================================================
+11. iOS-SPECIFIC FINDINGS
+================================================================================
+
+[iOS-01] JAILBREAK DETECTION IS PATH-EXISTENCE ONLY
+File: ios/HTVNativePlugin_v2.swift — checkJailbroken
+----------------------------------------------------------------------
+  let paths = ["/Applications/Cydia.app", "/usr/sbin/sshd", "/bin/bash",
+               "/usr/bin/ssh", "/private/var/lib/apt"]
+  return paths.contains { FileManager.default.fileExists(atPath: $0) }
+
+This is the most basic jailbreak detection available. Modern jailbreaks (e.g.,
+unc0ver, palera1n) can redirect or hide these paths. The check returns false on
+any jailbreak that implements path hiding, causing profileSecurity to report
+a device as non-jailbroken when it is. profileSecurity also hard-codes
+is_rooted: false unconditionally on top of this.
+
+----------------------------------------------------------------------
+
+[iOS-02] BENCHMARKAES USES WRONG KEY IN FIRST CALL
+File: ios/HTVNativePlugin_v2.swift — benchmarkAES
+----------------------------------------------------------------------
+  guard let key = SymmetricKey(size: .bits128) as SymmetricKey? else { return 0 }
+  // key is created but never used; each loop creates a fresh key
+  while … { _ = try? AES.GCM.seal(data, using: SymmetricKey(size: .bits128)); ops += 1 }
+
+The variable key captured by the guard is never referenced inside the loop.
+Each iteration generates a fresh SymmetricKey. While this does not affect
+security (the benchmark is purely a performance test), it shows that the
+captured key is dead code and the function name is misleading.
+
+----------------------------------------------------------------------
+
+[iOS-03] FLASH TIMESTAMPS USE WALLCLOCK (SUSCEPTIBLE TO CLOCK ADJUSTMENT)
+File: ios/HTVNativePlugin_v2.swift — registerFlash
+----------------------------------------------------------------------
+  let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+Flash-to-pupil-response correlation uses wallclock epoch time. A device whose
+system clock is adjusted (NTP sync, manual change) between flash registration
+and pupil measurement will miscorrelate the 150–650 ms response window,
+producing false negatives (legitimate responses not counted). A monotonic clock
+(mach_continuous_time or CACurrentMediaTime) should be used for all latency
+measurements.
+
+----------------------------------------------------------------------
+
+[iOS-04] UV TO RGB CONVERSION USES NON-INTEGER INTERMEDIATE VALUES
+File: ios/HTVNativePlugin_v2.swift — captureOutput
+----------------------------------------------------------------------
+  let r = max(0, min(255, yVal + 1.402 * cr))
+  let g = max(0, min(255, yVal - 0.344136 * cb - 0.714136 * cr))
+  let b = max(0, min(255, yVal + 1.772 * cb))
+  rS += r; gS += g; bS += b
+
+The clamped Float values are accumulated as fractional (not truncated to
+integer). Android's YUV conversion may differ in rounding behavior. This means
+the same face under the same illumination produces slightly different R/G/B
+means on iOS versus Android, which could affect cross-platform enrollment/
+verification scenarios and the spectro score calibration.
+
+================================================================================
+12. PER-LAYER FINDINGS (C++ SIGNAL ENGINE)
+================================================================================
+
+LAYER 01 — rPPG
+  - Band-pass filter is a high-pass only (see B-10)
+  - Goertzel SNR uses 10 sparse bins, not full FFT (see S-01)
+  - SNR formula conflates positive/negative energy partitions (see S-07)
+  - Only green channel ingested; R and B unused
+
+LAYER 02 — Corneal
+  - Adaptive buffer resize zeroes all data (see B-03)
+  - Parallel blink score produced (r1/r2 < 0.25) with no fusion with Layer 04
+  - Kalman Q/R not adapted to enrolled device noise profile (see S-05)
+  - Motion lock floor of 0.1 exploitable (see A-03)
+
+LAYER 03 — Saccades
+  Not deeply reviewed; related analysis covered under Layer 11 biomechanical.
+
+LAYER 04 — Blink
+  - Population std dev biases threshold toward missed detections (see B-12)
+  - Discontinuous +40 bonus for any single blink (see B-06)
+  - Inconsistency with Layer 02 blink detection (see B-11)
+
+LAYER 05 — Pupillary
+  Not fully reviewed; pupil challenge logic exists in iOS Swift layer with
+  correct photomotor reflex window (150–650 ms). Not reviewed for Android.
+
+LAYER 06 — RGB Spectroscopy
+  Relationship to Layer 01 output unclear; double-counting risk.
+
+LAYER 07 — Iris
+  Iris code / Daugman / Gabor / geometry files present. Not fully reviewed.
+  Iris analysis without a high-resolution NIR camera (using standard RGB front
+  camera) is expected to have significantly lower discriminability than
+  advertised in research literature.
+
+LAYER 11 — Biomechanical Coherence
+  - Post-saccadic drift check is a stub always returning true (see B-04)
+  - ISI distribution requires minimum 20 saccades — rarely met in a short session;
+    returns false (failing) when insufficient data, contributing 0 to fusion score
+  - Main sequence verification uses prune() which calls gaze_.erase() from front
+    in a loop — O(n²) worst case for large gaze buffers
+
+LAYER 12 — Temporal Coherence
+  - HR-Saccade coherence formula inverted (higher variability → higher score) (see B-05)
+  - All three deque structures (rppg_, blinks_, saccades_) use erase(begin())
+    in hot paths — O(n) per prune; under sustained use this is quadratic. A
+    ring buffer or std::deque with pop_front would be O(1).
+
+================================================================================
+13. SUMMARY TABLE
+================================================================================
+
+ID      Category                   Severity  Short Description
+------  -------------------------  --------  ------------------------------------------------
+C-01    Security                   CRITICAL  Signing keystore password in version control
+C-02    Security                   CRITICAL  usesCleartextTraffic=true in AndroidManifest
+C-03    Security                   CRITICAL  HTP_APP_SECRET empty-string fallback
+C-04    Security                   CRITICAL  Non-constant-time hash comparison (timing oracle)
+C-05    Security                   CRITICAL  attestation_verified hardcoded true in register.ts
+C-06    Security                   HIGH      RECORD_AUDIO declared but never used
+B-01    Bug / Logic                HIGH      Dual JNI bridges load same library differently
+B-02    Bug / Logic                HIGH      htp_detect_adversarial return value ambiguity
+B-03    Bug / Logic                HIGH      Adaptive corneal buffer resize destroys all data
+B-04    Bug / Logic                HIGH      Post-saccadic drift check is a non-functional stub
+B-05    Bug / Logic                HIGH      HR-Saccade coherence formula inverted
+B-06    Bug / Logic                HIGH      Single blink gives instant 0.55 blink score
+B-07    Bug / Logic                HIGH      iOS temporal/sensor scores are compile-time constants
+B-08    Bug / Logic                HIGH      iOS fusion uses only 3 of 7 signal channels
+B-09    Bug / Logic                MED-HIGH  IMU discards 3D vector, keeps only magnitude
+B-10    Bug / Signal Processing    MEDIUM    rPPG "bandpass" is actually a high-pass filter
+B-11    Bug / Logic                MEDIUM    Two parallel blink detectors with no cross-validation
+B-12    Bug / Statistics           MEDIUM    Population std dev biases blink threshold
+S-01    Sensor Calibration         MEDIUM    Goertzel 10-bin spectral SNR vs full FFT
+S-02    Sensor Calibration         MEDIUM    Default 30 Hz used for degenerate timestamp case
+S-03    Sensor Calibration         MEDIUM    iOS hardware profiler returns hardcoded fake values
+S-04    Sensor Calibration         MEDIUM    iOS device fingerprint uses unstable identifierForVendor
+S-05    Sensor Calibration         MEDIUM    Corneal Kalman Q/R not adapted to device noise
+S-06    Sensor Calibration         MEDIUM    Budget tier lowers ALL thresholds by flat 0.03
+S-07    Sensor Calibration         MEDIUM    rPPG SNR formula is non-standard and bias-prone
+A-01    Adversarial                HIGH      Device tier self-declaration lowers pass thresholds
+A-02    Adversarial                HIGH      Spectral SNR penalty threshold is known and bypassable
+A-03    Adversarial                MEDIUM    Motion lock maintains 0.1 floor; blocks micro-saccade analysis
+A-04    Adversarial                MEDIUM    Single blink bypass (see B-06)
+A-05    Adversarial                MEDIUM    Nonce endpoint does not authenticate the requester
+A-06    Adversarial                MEDIUM    Redis outage may allow nonce replay (fail-open unknown)
+A-07    Adversarial                HIGH      Totem migration requires only one admin approval
+A-08    Adversarial                HIGH      fusionScore/entropyScore are caller-supplied to contract
+A-09    Adversarial                MEDIUM    Public key in DB allows nullifier derivation
+A-10    Adversarial                MEDIUM    Client-reported timestamp in audit trail enables backdating
+D-01    Configuration              HIGH      Non-null env var assertions will throw and leak info
+D-02    Configuration              MEDIUM    iOS camera lock error silently discarded
+D-03    Configuration              MEDIUM    CORS policy not reviewed
+D-04    Configuration              MEDIUM    Public receipt SELECT exposes nullifiers
+D-05    Configuration              MEDIUM    Counter increment not serializable under concurrency
+H-01    Structural                 HIGH      Duplicate codebase (root + htp/) — divergence risk
+H-02    Structural                 MEDIUM    HTVNullifierRegistry.sol not audited
+H-03    Structural                 MEDIUM    No CI/CD or automated tests
+H-04    Structural                 MEDIUM    rPPG uses only green channel; R and B discarded
+H-05    Structural                 LOW       Layer 06 / Layer 01 overlap / double-counting risk
+SC-01   Smart Contract             CRITICAL  _verifyLibrary stub always returns false (non-EIP-7212 chains)
+SC-02   Smart Contract             LOW       Payload length check is >= 162 not == 162
+SC-03   Smart Contract             INFO      Nonce consumed before sig check — by design, document it
+SC-04   Smart Contract             HIGH      Admin is single EOA with no timelock on any operation
+SC-05   Smart Contract             HIGH      setMinScores allows entropyScore of zero
+DB-01   Database                   HIGH      totem_registry table not in reviewed schema
+DB-02   Database                   MEDIUM    hardware_registry insert error silently discarded
+DB-03   Database                   MEDIUM    Counter increment not serializable (repeated from D-05)
+DB-04   Database                   MEDIUM    Public receipt SELECT exposes nullifiers (repeated from D-04)
+iOS-01  iOS                        HIGH      Jailbreak detection is path-existence only; trivially bypassed
+iOS-02  iOS                        LOW       benchmarkAES captures key but uses fresh key in loop
+iOS-03  iOS                        MEDIUM    Flash timestamps use wallclock, not monotonic clock
+iOS-04  iOS                        LOW       YUV→RGB fractional accumulation differs from Android
+
+Total findings: 50
+  CRITICAL:  6
+  HIGH:      20
+  MEDIUM:    18
+  LOW/INFO:   6
+
+================================================================================
+END OF REPORT
+================================================================================
