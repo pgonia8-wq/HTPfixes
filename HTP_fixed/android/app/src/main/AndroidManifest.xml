@@ -1,0 +1,55 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.htp.humantrust">
+
+    <!-- FIX C-06: RECORD_AUDIO eliminado — no hay código de captura de audio.
+         FOREGROUND_SERVICE_MICROPHONE eliminado por la misma razón. -->
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.BODY_SENSORS"/>
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+
+    <uses-feature android:name="android.hardware.camera"           android:required="false"/>
+    <uses-feature android:name="android.hardware.camera.front"     android:required="false"/>
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="true"/>
+    <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false"/>
+
+    <application
+        android:name="${applicationName}"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:label="HTP"
+        android:supportsRtl="true"
+        android:theme="@style/LaunchTheme"
+        android:usesCleartextTraffic="false">
+        <!-- FIX C-02: usesCleartextTraffic=false — solo HTTPS permitido. -->
+        <!-- FIX C-01: key.properties eliminado del repo; credenciales solo en CI/CD. -->
+
+        <meta-data android:name="HTP_COPYRIGHT"  android:value="© 2026 Mario Fernando Palmieri. All rights reserved."/>
+        <meta-data android:name="HTP_VERSION"    android:value="5.1.0"/>
+        <meta-data android:name="HTP_BUILD_DATE" android:value="2026-05-28"/>
+        <meta-data android:name="HTP_AUTHOR"     android:value="Mario Fernando Palmieri"/>
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:theme="@style/LaunchTheme"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data
+                android:name="io.flutter.embedding.android.NormalTheme"
+                android:resource="@style/NormalTheme"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <meta-data android:name="flutterEmbedding" android:value="2"/>
+    </application>
+</manifest>
